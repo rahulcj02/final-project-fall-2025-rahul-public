@@ -1,0 +1,6 @@
+gb__learning_rate: 0.14
+gb__max_depth: 4
+gb__max_features: null
+gb__n_estimators: 200
+gb__subsample: 0.7
+select__k: 20

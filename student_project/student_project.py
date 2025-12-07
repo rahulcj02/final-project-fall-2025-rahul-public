@@ -15,11 +15,10 @@ import os
 import pandas as pd
 import numpy as np
 from collections import Counter
-
 # -------------------------
 # Section A: Data Loading
 # -------------------------
-def load_data(path=None):
+def load_data(path=None, prefer_full=False):
     """
     Load the student dataset.
 
@@ -38,10 +37,34 @@ def load_data(path=None):
     """
     # Helpful explicit error rather than returning None
     # Students should implement the loading logic described above.
-    raise NotImplementedError(
-        "load_data() is not implemented. Please load 'student-mat-mini.csv' (repo root) "
-        "or 'datasets/student-mat-mini.csv' and return a pandas DataFrame. "
-        "See scripts/generate_mini_dataset.py for generating the mini CSV."
+    root = Path(__file__).resolve().parents[1]
+    candidates = []
+    if path is not None:
+        p = Path(path)
+        candidates.append((root / p) if not p.is_absolute() else p)
+    candidates.extend([
+        root / "student-mat-mini.csv",
+        root / "datasets" / "student-mat-mini.csv",
+        root / ("student-mat.csv" if prefer_full else "student-mat-mini.csv"),
+        root / "datasets" / ("student-mat.csv" if prefer_full else "student-mat-mini.csv"),
+        root / "datasets" / "student-mat.csv",
+        root / "student-mat.csv",
+    ])
+
+    last_err = None
+    for p in candidates:
+        try:
+            if not p.exists():
+                continue
+            df = pd.read_csv(p, sep=None, engine="python")
+            if {"G1", "G2", "G3"}.issubset(df.columns):
+                return df
+        except Exception as e:
+            last_err = e
+            continue
+
+    raise FileNotFoundError(
+        f"Could not load dataset from expected paths. Last error: {last_err}"
     )
 
 
@@ -55,7 +78,11 @@ def summary_stats():
 
     TODO: implement using load_data().
     """
-    raise NotImplementedError("summary_stats() not implemented. Compute mean_G3 and median_absences.")
+    df = load_data()
+    return {
+        "mean_G3": float(df["G3"].mean()),
+        "median_absences": float(df["absences"].median()),
+    }
 
 
 def compute_correlations():
@@ -64,7 +91,9 @@ def compute_correlations():
 
     TODO: implement using load_data().
     """
-    raise NotImplementedError("compute_correlations() not implemented. Return df.corr(numeric_only=True).")
+    df = load_data()
+    num = df.select_dtypes(include=[np.number])
+    return num.corr(numeric_only=True)
 
 
 def preprocess_data(df):
@@ -81,7 +110,55 @@ def preprocess_data(df):
 
     NOTE: Tests assert target is exactly (G3 < 10) and will fail if you change it.
     """
-    raise NotImplementedError("preprocess_data(df) not implemented. See docstring for expected contract.")
+    from sklearn.preprocessing import MinMaxScaler  
+    df = df.copy()
+
+    if "G3" not in df.columns:
+        raise ValueError("G3 not found in dataset")
+
+    # Target
+    df["at_risk"] = (df["G3"] < 10).astype(int)
+
+    # Drop grade columns from features to prevent leakage
+    drop_cols = [c for c in ["G1", "G2", "G3"] if c in df.columns]
+    feature_df = df.drop(columns=drop_cols, errors="ignore")
+
+    # Separate target
+    y = feature_df["at_risk"].astype(int)
+    X = feature_df.drop(columns=["at_risk"])
+
+    # Identify dtypes
+    cat_cols = list(X.select_dtypes(include=["object"]).columns)
+    num_cols = list(X.select_dtypes(include=[np.number]).columns)
+
+    # Impute numeric with median
+    if num_cols:
+        for c in num_cols:
+            X[c] = X[c].fillna(X[c].median())
+
+    # Impute categoricals with mode, then one-hot encode
+    if cat_cols:
+        for c in cat_cols:
+            mode_val = X[c].mode(dropna=True)
+            fill = mode_val.iloc[0] if not mode_val.empty else "unknown"
+            X[c] = X[c].fillna(fill)
+        X = pd.get_dummies(X, columns=cat_cols, drop_first=False)
+
+    # Ensure no object columns remain
+    if not X.select_dtypes(include=["object"]).empty:
+        raise TypeError("Categorical columns not fully encoded to numeric.")
+
+    # Scale all feature columns to [0,1]
+    scaler = MinMaxScaler()
+    X_scaled = pd.DataFrame(
+        scaler.fit_transform(X.values),
+        columns=list(X.columns),
+        index=X.index,
+    )
+
+    # Reattach target (as int)
+    X_scaled["at_risk"] = y.values
+    return X_scaled
 
 
 # -------------------------
@@ -100,16 +177,20 @@ def train_gb_pipeline(X_train=None, y_train=None):
     try:
         from sklearn.pipeline import Pipeline
         from sklearn.ensemble import GradientBoostingClassifier
+        from sklearn.preprocessing import FunctionTransformer
     except Exception:
         raise NotImplementedError("sklearn not available in the environment; install dependencies.")
 
-    # Intentionally bare-bones pipeline (not fitted) so students must build preprocessor + fit
-    model = Pipeline([("classifier", GradientBoostingClassifier())])
-    # The correct implementation should construct and include a named "preprocessor"
-    # and call model.fit(X_train, y_train) before returning.
-    raise NotImplementedError(
-        "train_gb_pipeline() not implemented. Build a pipeline with a 'preprocessor' step and fit it."
-    )
+    preprocessor = FunctionTransformer(lambda z: z)
+
+    model = Pipeline([
+        ("preprocessor", preprocessor),
+        ("classifier", GradientBoostingClassifier(random_state=42)),
+    ])
+
+    if X_train is None or y_train is None:
+        raise ValueError("train_gb_pipeline requires X_train and y_train.")
+    return model.fit(X_train, y_train)
 
 
 # -------------------------
@@ -126,11 +207,76 @@ class DecisionTree:
 
     def fit(self, X, y):
         """Student: implement recursive split building and store in self.tree"""
-        raise NotImplementedError("DecisionTree.fit not implemented (student task)")
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=int)
+
+        def gini(labels):
+            if len(labels) == 0:
+                return 0.0
+            counts = np.bincount(labels, minlength=2) / len(labels)
+            return 1.0 - np.sum(counts ** 2)
+
+        def majority(labels):
+            cnt = Counter(labels)
+            if cnt.get(0, 0) == cnt.get(1, 0):
+                return 0
+            return 1 if cnt.get(1, 0) > cnt.get(0, 0) else 0
+
+        def best_split(x, t):
+            n, d = x.shape
+            base = gini(t)
+            best_gain, best_j, best_thr = 0.0, None, None
+            for j in range(d):
+                vals = np.unique(x[:, j])
+                if len(vals) <= 1:
+                    continue
+                thrs = (vals[:-1] + vals[1:]) / 2.0
+                for thr in thrs:
+                    left = x[:, j] <= thr
+                    right = ~left
+                    if not left.any() or not right.any():
+                        continue
+                    g = (left.sum()/n) * gini(t[left]) + (right.sum()/n) * gini(t[right])
+                    gain = base - g
+                    if gain > best_gain:
+                        best_gain, best_j, best_thr = gain, j, float(thr)
+            return best_j, best_thr, best_gain
+
+        def build(x, t, depth):
+            # stopping conditions
+            if len(t) == 0:
+                return {"leaf": True, "value": 0}
+            if self.max_depth is not None and depth >= self.max_depth:
+                return {"leaf": True, "value": majority(t)}
+            if gini(t) == 0.0:
+                return {"leaf": True, "value": int(t[0])}
+
+            j, thr, gain = best_split(x, t)
+            if j is None or gain <= 1e-12:
+                return {"leaf": True, "value": majority(t)}
+            left_idx = x[:, j] <= thr
+            right_idx = ~left_idx
+            left = build(x[left_idx], t[left_idx], depth + 1)
+            right = build(x[right_idx], t[right_idx], depth + 1)
+            return {"leaf": False, "feature": j, "threshold": thr, "left": left, "right": right}
+
+        self.tree = build(X, y, depth=0)
+        return self
 
     def predict(self, X):
         """Student: implement prediction traversal using self.tree"""
-        raise NotImplementedError("DecisionTree.predict not implemented (student task)")
+        if self.tree is None:
+            raise RuntimeError("DecisionTree not fit")
+        X = np.asarray(X, dtype=float)
+
+        def pred_one(node, row):
+            while not node["leaf"]:
+                j = node["feature"]
+                thr = node["threshold"]
+                node = node["left"] if row[j] <= thr else node["right"]
+            return int(node["value"])
+
+        return np.array([pred_one(self.tree, r) for r in X], dtype=int)
 
 
 class RandomForest:
@@ -149,8 +295,51 @@ class RandomForest:
 
     def fit(self, X, y):
         """Student: implement bagging + DecisionTree training"""
-        raise NotImplementedError("RandomForest.fit not implemented (student task)")
+        X = np.asarray(X, dtype=float)
+        y = np.asarray(y, dtype=int)
+
+        n = len(X)
+        m = self.sample_size if (self.sample_size is not None and self.sample_size > 0) else n
+
+        rng = np.random.RandomState(self.random_state)
+        self.trees = []
+        for i in range(self.n_estimators):
+            idx = rng.choice(n, size=m, replace=True)
+            Xt, yt = X[idx], y[idx]
+            tree = DecisionTree(max_depth=self.max_depth)
+            tree.fit(Xt, yt)
+            self.trees.append(tree)
+        return self
 
     def predict(self, X):
         """Student: implement majority-vote across self.trees"""
-        raise NotImplementedError("RandomForest.predict not implemented (student task)")
+        if not self.trees:
+            raise RuntimeError("RandomForest not fit")
+        X = np.asarray(X, dtype=float)
+        preds = np.stack([t.predict(X) for t in self.trees], axis=1)  
+        # majority vote; tie → 0
+        votes0 = (preds == 0).sum(axis=1)
+        votes1 = preds.shape[1] - votes0
+        return (votes1 > votes0).astype(int)
+
+    def predict_proba(self, X):
+        """
+        Return class probabilities averaged across trees.
+        Needed for ensembling/fusion in Phase 2.
+        """
+        if not self.trees:
+            raise RuntimeError("RandomForest not fit")
+        X = np.asarray(X, dtype=float)
+        votes = np.stack([t.predict(X) for t in self.trees], axis=1)  
+        p1 = votes.mean(axis=1)
+        p0 = 1.0 - p1
+        return np.stack([p0, p1], axis=1)
+    
+    def predict_proba(self, X):
+        if not self.trees:
+            raise RuntimeError("RandomForest not fit")
+        X = np.asarray(X, dtype=float)
+        votes = np.stack([t.predict(X) for t in self.trees], axis=1)
+        p1 = votes.mean(axis=1)
+        p0 = 1.0 - p1
+        return np.stack([p0, p1], axis=1)
